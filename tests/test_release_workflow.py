@@ -14,11 +14,13 @@ the shape of a real failure elsewhere in the estate:
    step and the directory it writes is the directory the publish step hands to
    the entry point. A release that builds nothing, or builds somewhere the
    publish never looks, attaches nothing and still reports success.
-3. **Engine ref** — one pinned ref, ``v3.7.0``, for both the wheel the entry
+3. **Engine ref** — one pinned ref, ``v3.8.1``, for both the wheel the entry
    point is installed from and the audience gate fetched beside it. A bare or
    floating install is the failure mode an unnoticed engine downgrade
    produces; installing an engine other than the one that publishes would gate
    the notes with a different engine than the one that attaches the assets.
+   The wheel is pinned by sha256 and checked before install, so a wheel
+   replaced under the same tag is refused rather than run.
 4. **Secrets** — exactly ``GITHUB_TOKEN`` (the Forgejo token) and
    ``GH_MIRROR_TOKEN`` (the GitHub mirror token). Nothing else.
 5. **No ``vars.*``** — the destinations are a committed file, not a CI variable.
@@ -45,7 +47,10 @@ WORKFLOW = ROOT / ".forgejo" / "workflows" / "forgejo-release.yml"
 
 # The one ref this workflow installs the engine from, fetches the audience gate
 # from, and the two secrets the publication is allowed to read.
-ENGINE_REF = "v3.7.0"
+ENGINE_REF = "v3.8.1"
+ENGINE_WHEEL_SHA256 = (
+    "d7218508317d069c59b26ebf22b0c7442486ad4ee485c8a4e8da4ca6f48121e5"
+)
 ALLOWED_SECRETS = {"GITHUB_TOKEN", "GH_MIRROR_TOKEN"}
 
 BUILD_STEP = "Build the release assets"
@@ -75,10 +80,18 @@ def _triggers(doc: dict) -> dict:
     raise AssertionError(f"workflow has no 'on:' trigger block; keys: {list(doc)}")
 
 
+# ``ops-engine/<ref>`` where the ref ends the path segment: the audience gate
+# builds the URL as ``.../ops-engine/<ref>`` with no trailing slash, and the
+# wheel URL carries the same shape before ``/releases/``. The lookahead ends
+# the ref at a separator or the end of the token, so a longer suffix cannot be
+# read as part of the version.
+_ENGINE_PATH_REF = re.compile(r"ops-engine/(v[0-9][0-9.]*)(?=[/\s\"']|$)")
+
+
 def _engine_refs(text: str) -> set[str]:
     """Every engine ref named: the wheel download and the audience-gate URL."""
     refs = set(re.findall(r"releases/download/(v[0-9][0-9.]*)/ops_engine-", text))
-    refs |= set(re.findall(r"ops-engine/(v[0-9][0-9.]*)/", text))
+    refs |= set(_ENGINE_PATH_REF.findall(text))
     return refs
 
 
@@ -121,20 +134,29 @@ def test_engine_is_pinned_to_the_exact_ref(text: str) -> None:
     # the drift this pins down.
     assert (
         f"https://github.com/LangeVC/ops-engine/releases/download/"
-        f"{ENGINE_REF}/ops_engine-3.7.0-py3-none-any.whl" in text
+        f"{ENGINE_REF}/ops_engine-3.8.1-py3-none-any.whl" in text
     ), "the entry point must be installed from the pinned wheel URL"
     assert "ops-engine==" not in text, "no PyPI (unpinned-index) install allowed"
     assert "git+https://" not in text, (
         "the engine must install from the released wheel, not a VCS ref"
     )
     assert "/main" not in text and "@HEAD" not in text, "no floating ref allowed"
+    # The wheel is pinned by content hash and checked before install: a wheel
+    # replaced under the same tag is refused rather than run. The hash is the
+    # published 3.8.1 wheel's, not a value read back from the download.
+    assert f'WHEEL_SHA256="{ENGINE_WHEEL_SHA256}"' in text, (
+        "the workflow must pin the 3.8.1 wheel by its published sha256"
+    )
+    assert "sha256sum -c" in text, (
+        "the workflow must verify the wheel sha256 before installing it"
+    )
 
 
 def test_audience_gate_is_fetched_from_the_same_pinned_ref(text: str) -> None:
     # The gate script is fetched by URL, so it carries its own ref; it must be
     # the same pinned ref as the install, or the notes are gated by a different
     # engine than the one that publishes.
-    urls = re.findall(r"ops-engine/(v[0-9][0-9.]*)/", text)
+    urls = _ENGINE_PATH_REF.findall(text)
     assert urls, "the audience gate is not fetched from a pinned engine ref"
     assert set(urls) == {ENGINE_REF}, (
         f"the audience gate must come from {ENGINE_REF!r}; found {sorted(set(urls))}"
@@ -356,7 +378,7 @@ def test_pin_and_committed_destinations_survive_the_asset_upgrade(
 ) -> None:
     """The asset work changes neither the pin nor the destination source.
 
-    The engine comes from exactly one ref, ``v3.7.0``, and the destinations
+    The engine comes from exactly one ref, ``v3.8.1``, and the destinations
     still come from the committed ``.ops.yaml``. Both are asserted against the
     changed workflow, together with the asset directory the build step
     produces, so this test is red on the workflow that has no build step and

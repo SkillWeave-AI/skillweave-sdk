@@ -194,7 +194,7 @@ jobs:
       # mirrored, so this needs no credential — the same fetch a version gate
       # uses elsewhere.
       #
-      # Pinned to the v3.7.4 tag.
+      # Pinned to the v3.8.1 tag.
       - name: Fetch the audience gate (canonical, ops-engine)
         run: |
           set -euo pipefail
@@ -203,7 +203,7 @@ jobs:
           # fetched into the same layout the engine repository has.
           GATE_ROOT="$RUNNER_TEMP/audience-gate"
           mkdir -p "$GATE_ROOT/scripts" "$GATE_ROOT/src/ops_engine/modules"
-          BASE="https://raw.githubusercontent.com/LangeVC/ops-engine/v3.7.4"
+          BASE="https://raw.githubusercontent.com/LangeVC/ops-engine/v3.8.1"
           curl -fsSL "$BASE/scripts/release_notes_audience_gate.py" \
             -o "$GATE_ROOT/scripts/release_notes_audience_gate.py"
           curl -fsSL "$BASE/src/ops_engine/modules/release_gates.py" \
@@ -326,10 +326,8 @@ jobs:
       # release, converges it, attaches the built files and verifies the declared
       # asset set on every destination.
       #
-      # The engine wheel is not available until the engine is released (v3.7.0).
-      # The install line below is correct for the released engine; the owner
-      # merges these branches only after that release, so the line cannot be
-      # tested until then.
+      # The engine wheel is the released ops-engine 3.8.1, pinned by content
+      # hash before it is installed; the version is read back below.
       - name: Publish the release to every destination
         env:
           TAG_NAME: "${{ github.event.inputs.tag_name || github.ref_name }}"
@@ -346,13 +344,17 @@ jobs:
           trap 'rm -f "$NOTES_FILE"' EXIT
           printf '%s\n' "$NOTES" > "$NOTES_FILE"
 
-          # The engine installs from the public wheel. This line is correct for
-          # the released v3.7.0 wheel and cannot be tested until that release
-          # exists.
+          # The engine installs from the public wheel, pinned by content hash.
+          # The sha256 is checked before the wheel is installed, so a wheel
+          # replaced under the same tag is refused rather than run.
           ENGINE_VENV="$(mktemp -d)/engine-venv"
           python3 -m venv "$ENGINE_VENV"
-          "$ENGINE_VENV/bin/python" -m pip install --quiet \
-            "https://github.com/LangeVC/ops-engine/releases/download/v3.7.4/ops_engine-3.7.4-py3-none-any.whl"
+          WHEEL_URL="https://github.com/LangeVC/ops-engine/releases/download/v3.8.1/ops_engine-3.8.1-py3-none-any.whl"
+          WHEEL_SHA256="d7218508317d069c59b26ebf22b0c7442486ad4ee485c8a4e8da4ca6f48121e5"
+          WHEEL="$RUNNER_TEMP/ops_engine-3.8.1-py3-none-any.whl"
+          curl -fsSL "$WHEEL_URL" -o "$WHEEL"
+          printf '%s  %s\n' "$WHEEL_SHA256" "$WHEEL" | sha256sum -c -
+          "$ENGINE_VENV/bin/python" -m pip install --quiet "$WHEEL"
 
           # Prove what was installed. The version is read back from the same
           # interpreter that runs the CLI below, so a wheel that installed but
@@ -361,7 +363,7 @@ jobs:
           import importlib.metadata as md
           import sys
 
-          REQUIRED = "3.7.4"
+          REQUIRED = "3.8.1"
           got = md.version("ops-engine")
           if got != REQUIRED:
               sys.stderr.write(
