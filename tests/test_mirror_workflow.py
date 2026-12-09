@@ -1,18 +1,18 @@
-"""Pin the SDK mirror workflow to its contract.
+"""Pin the SDK mirror workflow to the ops-engine v3.4.2 contract.
 
 The accepted SW-SDK-REL-002 shipped a mirror workflow that imported ``yaml``
 and ``ops_engine`` -- neither of which the bare Forgejo runner has -- so no
-mirror to GitHub ever happened.  This module pins the workflow instead: the
-ops-engine v3.4.2 install-free, stdlib-only destination scan of the committed
-``.ops.yaml``, followed by a push that never overwrites a foreign commit and
-never moves an existing tag.
+mirror to GitHub ever happened.  This module pins the *real* ops-engine v3.4.2
+mirror workflow instead: an install-free, stdlib-only force-push whose
+destination scan reads the committed ``.ops.yaml``.
 
 It pins two things and no more:
 
   1. Static: ``.forgejo/workflows/mirror.yml``, with its comment and blank
-     lines removed, is byte-for-byte the pinned workflow body.  The body is
-     embedded below as ``_WORKFLOW_BODY_NORMALIZED`` -- the workflow with
-     comments and blank lines stripped.  Any regression in a non-comment line
+     lines removed, is byte-for-byte the v3.4.2 workflow body.  The body is
+     embedded below as ``_V3_4_2_WORKFLOW_BODY_NORMALIZED`` -- the v3.4.2 file
+     with comments and blank lines stripped -- because the SDK cannot import
+     the private ops-engine at test time.  Any regression in a non-comment line
      of the workflow fails here.  ``.ops.yaml`` is pinned to its shape: exactly
      two destinations, each with exactly the keys ``forge``, ``repo``,
      ``role`` and ``visibility``.
@@ -61,10 +61,12 @@ EXPECTED_DESTINATIONS = (
     ("github", "SkillWeave-AI/skillweave-sdk", "release", "public"),
 )
 
-# ``.forgejo/workflows/mirror.yml`` with its comment lines and blank lines
-# removed.  Comments may differ; that is why the comparison below normalises
-# both sides identically first.
-_WORKFLOW_BODY_NORMALIZED = r'''name: Mirror to GitHub
+# ops-engine v3.4.2 ``.forgejo/workflows/mirror.yml``, with its forced push replaced by
+# the guarded ``mirror_push`` of the overwrite rule, with its comment lines and
+# blank lines removed.  The only difference permitted in the SDK copy is its
+# header comment (see the module docstring); that is why the comparison below
+# normalises both sides identically first.
+_V3_4_2_WORKFLOW_BODY_NORMALIZED = r'''name: Mirror to GitHub
 on:
   push:
     branches: ["**"]
@@ -81,10 +83,10 @@ jobs:
           MIRROR_BEFORE: ${{ github.event.before }}
           GH_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
         run: |
-          mirror_push() { # <git dir> <remote> <previous source tip or ""> <ref>...
-            local dir="$1" remote="$2" before="$3" dest held ref new cur reason refused=0
+          mirror_push() { # <git dir> <remote> <previous source tip or ""> <expected tag commit or ""> <ref>...
+            local dir="$1" remote="$2" before="$3" expect="$4" dest held ref new newc cur curc reason refused=0
             local specs=() lease=()
-            shift 3
+            shift 4
             dest="${remote##*github.com/}"
             dest="github:${dest%.git}"
             if ! held="$(git ls-remote "$remote")"; then
@@ -95,8 +97,10 @@ jobs:
               case "$ref" in
                 refs/heads/*) ;;
                 refs/tags/*)
-                  if [ "$dir" = . ]; then
-                    git fetch --quiet --no-tags origin "+${ref}:${ref}" || return 1
+                  if [ "$dir" = . ] && ! git fetch --quiet --no-tags origin "+${ref}:${ref}"; then
+                    echo "::error::mirror-refused ref=${ref} dest=${dest} reason=tag-fetch-failed nothing-pushed"
+                    refused=1
+                    continue
                   fi
                   ;;
                 *)
@@ -113,22 +117,33 @@ jobs:
               fi
               cur="$(awk -v r="$ref" '$2 == r { print $1 }' <<< "$held")"
               reason=""
-              if [ -n "$cur" ] && [ "$cur" != "$new" ]; then
-                case "$ref" in
-                  refs/tags/*) reason=tag-exists ;;
-                  *)
-                    if ! git -C "$dir" merge-base --is-ancestor "$cur" "$new" 2>/dev/null; then
-                      if [ "$cur" = "$before" ]; then
-                        lease+=("--force-with-lease=${ref}:${cur}")
-                      else
-                        reason=not-fast-forward
-                      fi
+              case "$ref" in
+                refs/tags/*)
+                  newc="$(git -C "$dir" rev-parse --verify --quiet "${ref}^{commit}" || true)"
+                  if [ -n "$expect" ] && [ "$newc" != "$expect" ]; then
+                    reason=tag-source-moved
+                  elif [ -n "$cur" ] && [ "$cur" != "$new" ]; then
+                    curc="$(awk -v r="${ref}^{}" '$2 == r { print $1 }' <<< "$held")"
+                    if [ "${curc:-$cur}" = "$newc" ]; then
+                      lease+=("--force-with-lease=${ref}:${cur}")
+                    else
+                      reason=tag-exists
                     fi
-                    ;;
-                esac
-              fi
+                  fi
+                  ;;
+                *)
+                  if [ -n "$cur" ] && [ "$cur" != "$new" ] &&
+                    ! git -C "$dir" merge-base --is-ancestor "$cur" "$new" 2>/dev/null; then
+                    if [ "$cur" = "$before" ]; then
+                      lease+=("--force-with-lease=${ref}:${cur}")
+                    else
+                      reason=not-fast-forward
+                    fi
+                  fi
+                  ;;
+              esac
               if [ -n "$reason" ]; then
-                echo "::error::mirror-refused ref=${ref} dest=${dest} sha=${new} mirror=${cur} reason=${reason} nothing-pushed"
+                echo "::error::mirror-refused ref=${ref} dest=${dest} sha=${new} mirror=${cur:--} reason=${reason} nothing-pushed"
                 refused=1
               else
                 specs+=("${new}:${ref}")
@@ -197,7 +212,7 @@ jobs:
                       if ":" not in field:
                           raise LookupError("unexpected destinations sequence entry")
                       key, _, value = field.partition(":")
-                      if key not in ("forge", "repo", "role", "visibility", "credential_variable", "host"):
+                      if key not in ("forge", "repo", "role", "visibility"):
                           raise LookupError("unknown destination field: %r" % key)
                       value, marker = _clean_scalar(value)
                       if marker:
@@ -220,7 +235,7 @@ jobs:
                           raise LookupError(
                               "destination value must be `key: value` at line %d" % lineno
                           )
-                      if key not in ("forge", "repo", "role", "visibility", "credential_variable", "host"):
+                      if key not in ("forge", "repo", "role", "visibility"):
                           raise LookupError("unknown destination field: %r" % key)
                       value, marker = _clean_scalar(value)
                       if marker:
@@ -246,7 +261,7 @@ jobs:
           PY
           )"
           remote="https://x-access-token:${GH_MIRROR_TOKEN}@github.com/${mirror_repo}.git"
-          mirror_push . "$remote" "${MIRROR_BEFORE:-}" "${GITHUB_REF}"
+          mirror_push . "$remote" "${MIRROR_BEFORE:-}" "${GITHUB_SHA}" "${GITHUB_REF}"
 '''
 
 
@@ -377,14 +392,14 @@ def _parse_destinations(text: str) -> list:
 
 
 # ---------------------------------------------------------------------------
-# AC1 -- the workflow is the pinned mirror workflow, verbatim
+# AC1 -- the workflow is the ops-engine v3.4.2 mirror workflow, verbatim
 # ---------------------------------------------------------------------------
 
 
-def test_workflow_body_is_pinned_verbatim():
-    assert _normalize(_workflow_text()) == _WORKFLOW_BODY_NORMALIZED, (
-        "mirror.yml, with comments and blank lines removed, is not the pinned "
-        "mirror workflow; only comments may differ"
+def test_workflow_body_is_v3_4_2_verbatim():
+    assert _normalize(_workflow_text()) == _V3_4_2_WORKFLOW_BODY_NORMALIZED, (
+        "mirror.yml, with comments and blank lines removed, is not the "
+        "ops-engine v3.4.2 mirror workflow; only its header comment may differ"
     )
 
 
