@@ -120,7 +120,7 @@ jobs:
               case "$ref" in
                 refs/tags/*)
                   newc="$(git -C "$dir" rev-parse --verify --quiet "${ref}^{commit}" || true)"
-                  if [ -n "$expect" ] && [ "$newc" != "$expect" ]; then
+                  if [ -n "$expect" ] && [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "$newc" != "$expect" ]; then
                     reason=tag-source-moved
                   elif [ -n "$cur" ] && [ "$cur" != "$new" ]; then
                     curc="$(awk -v r="${ref}^{}" '$2 == r { print $1 }' <<< "$held")"
